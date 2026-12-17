@@ -17,14 +17,9 @@ use crate::middleware::{ipv4_domain_security_headers, security_headers};
 use crate::static_assets;
 
 fn build_main_router(state: AppState) -> Router {
-    Router::new()
+    handlers::site_routes(&state.site_domain)
         .route("/", get(handlers::root_redirect))
-        .route("/favicon.ico", get(handlers::favicon))
-        .route("/site.webmanifest", get(handlers::manifest))
         .route("/health", get(handlers::health))
-        .route("/openapi.json", get(handlers::openapi_json))
-        .route("/robots.txt", get(handlers::robots_txt))
-        .route("/sitemap.xml", get(handlers::sitemap_xml))
         .route("/json", get(handlers::json_handler))
         .route("/ip", get(handlers::ip_handler))
         .route("/asn", get(handlers::asn_handler))

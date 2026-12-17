@@ -1,7 +1,8 @@
 //! Internationalization support with PO-file-based translations and locale negotiation.
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
+mod catalog;
+
+pub use catalog::translate;
 
 use axum::http::HeaderMap;
 
@@ -122,140 +123,6 @@ impl Locale {
     }
 }
 
-type Catalog = HashMap<&'static str, &'static str>;
-
-struct Translations {
-    catalogs: HashMap<Locale, Catalog>,
-}
-
-impl Translations {
-    fn get<'a>(&self, locale: Locale, msgid: &'a str) -> &'a str {
-        self.catalogs
-            .get(&locale)
-            .and_then(|cat| cat.get(msgid).copied())
-            .unwrap_or(msgid)
-    }
-}
-
-fn parse_po(source: &'static str) -> Catalog {
-    let mut catalog = HashMap::new();
-    let mut current_msgid = String::new();
-    let mut current_msgstr = String::new();
-    let mut reading = Reading::None;
-
-    for line in source.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            if reading == Reading::Msgstr && !current_msgid.is_empty() {
-                insert_entry(&mut catalog, &current_msgid, &current_msgstr, source);
-                current_msgid.clear();
-                current_msgstr.clear();
-            }
-            reading = Reading::None;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("msgid ") {
-            if reading == Reading::Msgstr && !current_msgid.is_empty() {
-                insert_entry(&mut catalog, &current_msgid, &current_msgstr, source);
-            }
-            current_msgid.clear();
-            current_msgstr.clear();
-            append_quoted(&mut current_msgid, rest);
-            reading = Reading::Msgid;
-        } else if let Some(rest) = trimmed.strip_prefix("msgstr ") {
-            append_quoted(&mut current_msgstr, rest);
-            reading = Reading::Msgstr;
-        } else if trimmed.starts_with('"') {
-            match reading {
-                Reading::Msgid => append_quoted(&mut current_msgid, trimmed),
-                Reading::Msgstr => append_quoted(&mut current_msgstr, trimmed),
-                Reading::None => {}
-            }
-        }
-    }
-
-    if reading == Reading::Msgstr && !current_msgid.is_empty() {
-        insert_entry(&mut catalog, &current_msgid, &current_msgstr, source);
-    }
-
-    catalog
-}
-
-fn insert_entry(catalog: &mut Catalog, msgid: &str, msgstr: &str, source: &'static str) {
-    if msgstr.is_empty() {
-        return;
-    }
-    // Try to find the strings in the static source to get &'static str references,
-    // avoiding heap allocation. This works for most strings, but fails for strings
-    // containing escape sequences (e.g. \") since the unescaped text differs from
-    // the raw PO source. In that case, leak a heap-allocated copy. This is acceptable
-    // because translations are loaded once at startup.
-    let id_static = find_in_static(source, msgid).unwrap_or_else(|| leak_string(msgid));
-    let str_static = find_in_static(source, msgstr).unwrap_or_else(|| leak_string(msgstr));
-    catalog.insert(id_static, str_static);
-}
-
-fn leak_string(s: &str) -> &'static str {
-    Box::leak(s.to_owned().into_boxed_str())
-}
-
-fn find_in_static(source: &'static str, needle: &str) -> Option<&'static str> {
-    source
-        .find(needle)
-        .map(|pos| &source[pos..pos + needle.len()])
-}
-
-fn append_quoted(target: &mut String, quoted: &str) {
-    let s = quoted.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let inner = &s[1..s.len() - 1];
-        let unescaped = inner
-            .replace("\\\\", "\x00")
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"")
-            .replace('\x00', "\\");
-        target.push_str(&unescaped);
-    }
-}
-
-#[derive(PartialEq)]
-enum Reading {
-    None,
-    Msgid,
-    Msgstr,
-}
-
-static TRANSLATIONS: LazyLock<Translations> = LazyLock::new(|| {
-    let mut catalogs = HashMap::new();
-    catalogs.insert(Locale::En, parse_po(include_str!("../locales/en.po")));
-    catalogs.insert(Locale::Es, parse_po(include_str!("../locales/es.po")));
-    catalogs.insert(Locale::De, parse_po(include_str!("../locales/de.po")));
-    catalogs.insert(Locale::Ja, parse_po(include_str!("../locales/ja.po")));
-    catalogs.insert(Locale::Ko, parse_po(include_str!("../locales/ko.po")));
-    catalogs.insert(Locale::Id, parse_po(include_str!("../locales/id.po")));
-    catalogs.insert(Locale::Fr, parse_po(include_str!("../locales/fr.po")));
-    catalogs.insert(Locale::Ru, parse_po(include_str!("../locales/ru.po")));
-    catalogs.insert(Locale::Pt, parse_po(include_str!("../locales/pt.po")));
-    catalogs.insert(Locale::It, parse_po(include_str!("../locales/it.po")));
-    catalogs.insert(
-        Locale::ZhHant,
-        parse_po(include_str!("../locales/zh-Hant.po")),
-    );
-    catalogs.insert(
-        Locale::ZhHans,
-        parse_po(include_str!("../locales/zh-Hans.po")),
-    );
-    catalogs.insert(Locale::Nl, parse_po(include_str!("../locales/nl.po")));
-    catalogs.insert(Locale::Ar, parse_po(include_str!("../locales/ar.po")));
-    Translations { catalogs }
-});
-
-pub fn translate(locale: Locale, msgid: &str) -> &str {
-    TRANSLATIONS.get(locale, msgid)
-}
-
 pub fn negotiate_locale(headers: &HeaderMap) -> Locale {
     let accept = match headers.get("Accept-Language").and_then(|v| v.to_str().ok()) {
         Some(v) => v,
@@ -303,17 +170,8 @@ fn parse_accept_language_part(part: &str) -> (&str, f32) {
 
 fn match_language_tag(tag: &str) -> Option<Locale> {
     let tag_lower = tag.to_ascii_lowercase();
-
-    // Exact matches (case-insensitive)
-    match tag_lower.as_str() {
-        "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" => return Some(Locale::ZhHant),
-        "zh-hans" | "zh-cn" | "zh-sg" | "zh-my" => return Some(Locale::ZhHans),
-        "pt-br" | "pt" => return Some(Locale::Pt),
-        _ => {}
-    }
-
-    // Try primary subtag
-    let primary = tag_lower.split('-').next().unwrap_or(&tag_lower);
+    let mut subtags = tag_lower.split('-');
+    let primary = subtags.next()?;
     match primary {
         "en" => Some(Locale::En),
         "es" => Some(Locale::Es),
@@ -325,7 +183,10 @@ fn match_language_tag(tag: &str) -> Option<Locale> {
         "ru" => Some(Locale::Ru),
         "pt" => Some(Locale::Pt),
         "it" => Some(Locale::It),
-        "zh" => Some(Locale::ZhHans),
+        "zh" => match subtags.next() {
+            Some("hant" | "tw" | "hk" | "mo") => Some(Locale::ZhHant),
+            _ => Some(Locale::ZhHans),
+        },
         "nl" => Some(Locale::Nl),
         "ar" => Some(Locale::Ar),
         _ => None,
@@ -396,6 +257,12 @@ mod tests {
             "zh-TW,zh;q=0.9,en;q=0.8".parse().unwrap(),
         );
         assert_eq!(negotiate_locale(&headers), Locale::ZhHant);
+    }
+
+    #[test]
+    fn chinese_script_precedes_region() {
+        assert_eq!(match_language_tag("zh-Hant-TW"), Some(Locale::ZhHant));
+        assert_eq!(match_language_tag("ZH-hans-HK"), Some(Locale::ZhHans));
     }
 
     #[test]
@@ -473,25 +340,6 @@ mod tests {
         assert_eq!(Locale::Pt.mmdb_key(), "pt-BR");
         assert_eq!(Locale::ZhHans.mmdb_key(), "zh-CN");
         assert_eq!(Locale::Ko.mmdb_key(), "en");
-    }
-
-    #[test]
-    fn all_locales_have_translations() {
-        for locale in Locale::ALL {
-            let result = translate(*locale, "What is my IP address?");
-            assert!(
-                !result.is_empty(),
-                "locale {:?} has no translation for title",
-                locale
-            );
-        }
-    }
-
-    #[test]
-    fn parse_po_handles_multiline() {
-        // We cannot use parse_po directly with a non-static str for the
-        // static-reference optimization, but we can verify the PO files load.
-        let _ = translate(Locale::Es, "FAQ");
     }
 
     #[test]

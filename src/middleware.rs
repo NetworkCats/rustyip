@@ -29,7 +29,12 @@ pub fn ipv4_domain_security_headers(mut response: Response) -> Response {
 fn apply_common_security_headers(headers: &mut axum::http::HeaderMap) {
     // Room for the common headers plus the per-domain ones, so the map grows
     // at most once instead of rehashing repeatedly while headers are added.
-    headers.reserve(8);
+    headers.reserve(9);
+    // IP responses vary per visitor, even when the URL is identical.
+    // Public documents and static assets set their own policy.
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("private, no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

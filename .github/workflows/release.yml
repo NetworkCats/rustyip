@@ -40,10 +40,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
+
+      - name: Check browser IP validation
+        run: node --test tests/frontend.test.mjs
 
   # ---- Build and push Docker image ----
   build:

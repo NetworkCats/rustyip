@@ -31,7 +31,7 @@ frontend http_in
 
     # Gzip compression
     compression algo gzip
-    compression type text/html text/plain application/json text/css
+    compression type text/html text/plain text/css text/javascript application/javascript application/json application/manifest+json application/xml
 
     # Access to port 80 is restricted to Cloudflare IPs at the firewall level
     # All requests reaching HAProxy come from Cloudflare; no additional ACL validation is required.
@@ -85,7 +85,7 @@ frontend https_in
 
     # Gzip compression
     compression algo gzip
-    compression type text/html text/plain application/json text/css
+    compression type text/html text/plain text/css text/javascript application/javascript application/json application/manifest+json application/xml
 
     # Access to port 443 is restricted to Cloudflare IPs at the firewall level
     # All requests reaching HAProxy come from Cloudflare; no additional ACL validation is required.

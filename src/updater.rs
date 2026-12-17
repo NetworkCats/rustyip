@@ -1,25 +1,24 @@
-//! Background database updater: downloads and hot-swaps the MMDB database on a daily schedule.
+//! Background database updater: downloads and hot-swaps the MMDB database on a UTC schedule.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::db::{DbReader, SharedDb, load_db};
 
+type UpdateError = Box<dyn std::error::Error + Send + Sync>;
+
 #[cfg(test)]
 use crate::db::new_shared;
 
-pub async fn ensure_db_exists(
-    db_path: &Path,
-    update_url: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if db_path.exists() {
+pub async fn ensure_db_exists(db_path: &Path, update_url: &str) -> Result<(), UpdateError> {
+    if fs::try_exists(db_path).await? {
         return Ok(());
     }
 
@@ -38,8 +37,8 @@ pub async fn init_db(
     shared_db: &SharedDb,
     db_path: &Path,
     update_url: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let reader = if db_path.exists() {
+) -> Result<(), UpdateError> {
+    let reader = if fs::try_exists(db_path).await? {
         validate_db_off_runtime(db_path).await?
     } else {
         if let Some(parent) = db_path.parent() {
@@ -55,62 +54,43 @@ pub async fn init_db(
 /// Downloads the database to a temp file, validates it, and atomically
 /// renames it into place. Returns the validated reader for immediate use.
 /// Cleans up the temp file on any failure.
-async fn download_db(
-    url: &str,
-    dest: &Path,
-) -> Result<DbReader, Box<dyn std::error::Error + Send + Sync>> {
-    let tmp_path = dest.with_extension("mmdb.tmp");
+async fn download_db(url: &str, dest: &Path) -> Result<DbReader, UpdateError> {
+    // A unique file on the destination filesystem permits atomic replacement.
+    // TempPath also removes partial downloads if the future is cancelled.
+    let parent = dest.parent().unwrap_or(Path::new(".")).to_owned();
+    let temp =
+        tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(parent)).await??;
+    let (file, temp_path) = temp.into_parts();
+    stream_to_file(url, fs::File::from_std(file)).await?;
 
-    if let Err(e) = stream_to_file(url, &tmp_path).await {
-        let _ = fs::remove_file(&tmp_path).await;
-        return Err(e);
-    }
-
-    let reader = match validate_db_off_runtime(&tmp_path).await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path).await;
-            return Err(e);
-        }
-    };
-
-    if let Err(e) = fs::rename(&tmp_path, dest).await {
-        let _ = fs::remove_file(&tmp_path).await;
-        return Err(e.into());
-    }
-
+    let reader = validate_db_off_runtime(&temp_path).await?;
+    fs::rename(&temp_path, dest).await?;
     Ok(reader)
 }
 
-async fn stream_to_file(
-    url: &str,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn stream_to_file(url: &str, file: fs::File) -> Result<(), UpdateError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()?;
-
     let mut response = client.get(url).send().await?.error_for_status()?;
 
-    let mut file = fs::File::create(path).await?;
+    // Batch small network chunks before dispatching writes to the blocking pool.
+    let mut file = BufWriter::with_capacity(256 * 1024, file);
     while let Some(chunk) = response.chunk().await? {
         file.write_all(&chunk).await?;
     }
-    file.shutdown().await?;
-
+    file.flush().await?;
     Ok(())
 }
 
-fn validate_db(path: &Path) -> Result<DbReader, Box<dyn std::error::Error + Send + Sync>> {
+fn validate_db(path: &Path) -> Result<DbReader, UpdateError> {
     load_db(path).map_err(|e| e.into())
 }
 
 /// Runs `validate_db` on the blocking thread pool. It reads the whole ~100 MB
 /// file synchronously, and the 1 vCPU production host has a single runtime
 /// worker, so loading inline would stall every in-flight request meanwhile.
-async fn validate_db_off_runtime(
-    path: &Path,
-) -> Result<DbReader, Box<dyn std::error::Error + Send + Sync>> {
+async fn validate_db_off_runtime(path: &Path) -> Result<DbReader, UpdateError> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || validate_db(&path)).await?
 }
@@ -188,8 +168,11 @@ pub async fn run_updater(
                 break;
             }
         }
-        if let Err(e) = update_db(&shared_db, &db_path, &update_url).await {
-            error!("database update failed: {e}");
+        let update = update_db(&shared_db, &db_path, &update_url);
+        match cancel.run_until_cancelled(update).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => error!("database update failed: {e}"),
+            None => break,
         }
     }
 }
@@ -198,7 +181,7 @@ async fn update_db(
     shared_db: &SharedDb,
     db_path: &Path,
     update_url: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), UpdateError> {
     let reader = download_db(update_url, db_path).await?;
     shared_db.store(Arc::new(Some(reader.into())));
     let size = fs::metadata(db_path)
@@ -247,7 +230,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_db_exists_skips_download_when_file_present() {
         let path = test_db_path();
-        let result = ensure_db_exists(&path, "https://invalid.example.com/db.mmdb").await;
+        let result = ensure_db_exists(&path, "invalid-url").await;
         assert!(result.is_ok());
     }
 
@@ -258,7 +241,7 @@ mod tests {
 
         // This will fail at the download stage (invalid URL), but the parent
         // directories should still be created before the download attempt.
-        let _ = ensure_db_exists(&nested_path, "https://invalid.example.com/db.mmdb").await;
+        let _ = ensure_db_exists(&nested_path, "invalid-url").await;
 
         assert!(nested_path.parent().unwrap().exists());
     }
@@ -267,40 +250,54 @@ mod tests {
     async fn download_db_cleans_up_tmp_on_download_failure() {
         let dir = TempDir::new().unwrap();
         let dest = dir.path().join("test.mmdb");
-        let tmp_path = dest.with_extension("mmdb.tmp");
-
-        let result = download_db("https://invalid.example.com/db.mmdb", &dest).await;
+        let result = download_db("invalid-url", &dest).await;
         assert!(result.is_err());
-        assert!(
-            !tmp_path.exists(),
-            "temp file should be cleaned up on failure"
-        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
-    async fn download_db_cleans_up_tmp_on_validation_failure() {
+    async fn invalid_download_preserves_previous_database() {
         let dir = TempDir::new().unwrap();
         let dest = dir.path().join("test.mmdb");
-        let tmp_path = dest.with_extension("mmdb.tmp");
+        fs::write(&dest, b"previous database").await.unwrap();
 
-        // Pre-create a temp file with invalid content to simulate a download
-        // that succeeds but produces an invalid MMDB.
-        tokio::fs::write(&tmp_path, b"not a valid mmdb")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "invalid MMDB" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        // validate_db will fail, and the temp file should be cleaned up.
-        let result = validate_db(&tmp_path);
-        assert!(result.is_err());
+        let error = download_db(&url, &dest).await.err().unwrap();
+        server.abort();
+        assert!(error.is::<maxminddb::MaxMindDbError>(), "{error}");
+        assert_eq!(fs::read(dest).await.unwrap(), b"previous database");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
-        // Simulate the cleanup that download_db performs on validation failure.
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_path).await;
+    #[tokio::test]
+    async fn cancellation_during_download_cleans_up_and_keeps_reader() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("test.mmdb");
+        let db = new_shared(load_db(&test_db_path()).unwrap());
+        let original = db.load_full();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+
+        // Accept the request but leave the HTTP response pending.
+        let stalled = async {
+            let (_socket, _) = listener.accept().await.unwrap();
+            cancel.cancel();
+            std::future::pending::<()>().await;
+        };
+        let update = cancel.run_until_cancelled(update_db(&db, &dest, &url));
+        tokio::select! {
+            () = stalled => unreachable!(),
+            result = tokio::time::timeout(Duration::from_secs(5), update) => {
+                assert!(result.unwrap().is_none());
+            }
         }
-        assert!(
-            !tmp_path.exists(),
-            "temp file should be cleaned up after validation failure"
-        );
+        assert!(Arc::ptr_eq(&original, &db.load_full()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -312,7 +309,7 @@ mod tests {
         let handle = spawn_updater(
             shared_db,
             PathBuf::from("/nonexistent/path.mmdb"),
-            "https://invalid.example.com/db.mmdb".to_string(),
+            "invalid-url".to_string(),
             (0, 20),
             6,
             cancel.clone(),

@@ -22,15 +22,15 @@ pub async fn ipv4_ip_handler(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let ip = extract_ip_from_header(&headers, "X-IPv4-Client-IP", state.dev_mode)?;
+    if !ip.is_ipv4() {
+        return Err(AppError::InvalidIp);
+    }
     let origin = format!("https://{}", state.site_domain);
     Ok((
         [
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
-            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET".to_owned()),
-            (
-                header::HeaderName::from_static("access-control-max-age"),
-                "86400".to_owned(),
-            ),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.as_str()),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET"),
+            (header::ACCESS_CONTROL_MAX_AGE, "86400"),
         ],
         format!("{ip}\n"),
     )

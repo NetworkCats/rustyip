@@ -1,33 +1,66 @@
-use std::sync::Arc;
+//! Site documents depend only on startup configuration. Build each once and
+//! share the underlying bytes across requests for this router.
 
-use axum::extract::State;
+use std::fmt::Write as _;
+
+use axum::Router;
+use axum::body::Bytes;
 use axum::http::header;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::Redirect;
+use axum::routing::{MethodRouter, get};
 
 use crate::i18n::Locale;
 
 use super::AppState;
 
-pub async fn openapi_json(State(state): State<AppState>) -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-        String::from(state.openapi_json.as_ref()),
-    )
-        .into_response()
+pub(crate) fn site_routes(domain: &str) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/favicon.ico",
+            get(|| async { Redirect::permanent("/static/icons/favicon.ico") }),
+        )
+        .route(
+            "/site.webmanifest",
+            document("application/manifest+json; charset=utf-8", manifest(domain)),
+        )
+        .route(
+            "/openapi.json",
+            document("application/json; charset=utf-8", openapi_json(domain)),
+        )
+        .route(
+            "/robots.txt",
+            document("text/plain; charset=utf-8", robots_txt(domain)),
+        )
+        .route(
+            "/sitemap.xml",
+            document("application/xml; charset=utf-8", sitemap_xml(domain)),
+        )
 }
 
-pub fn build_openapi_json(site_domain: &str) -> Arc<str> {
+fn document(content_type: &'static str, body: String) -> MethodRouter<AppState> {
+    let bytes = Bytes::from(body);
+    get(move || async move {
+        (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            bytes,
+        )
+    })
+}
+
+fn openapi_json(site_domain: &str) -> String {
     let mut spec: serde_json::Value = serde_json::from_str(include_str!("../../openapi.json"))
         .expect("openapi.json must be valid");
 
     let server_url = format!("https://{site_domain}");
     spec["servers"] = serde_json::json!([{ "url": server_url }]);
 
-    let json = serde_json::to_string_pretty(&spec).expect("serialization cannot fail");
-    Arc::from(json)
+    serde_json::to_string_pretty(&spec).expect("serialization cannot fail")
 }
 
-pub async fn robots_txt(State(state): State<AppState>) -> Response {
+fn robots_txt(domain: &str) -> String {
     let mut disallow = String::new();
     for path in &[
         "/json",
@@ -43,61 +76,50 @@ pub async fn robots_txt(State(state): State<AppState>) -> Response {
         "/health",
         "/openapi.json",
     ] {
-        disallow.push_str(&format!("Disallow: {path}\n"));
+        writeln!(disallow, "Disallow: {path}").unwrap();
     }
 
-    let body = format!(
-        "User-agent: *\n\
-         Allow: /\n\
-         {disallow}\
-         \n\
-         Sitemap: https://{}/sitemap.xml\n",
-        state.site_domain
-    );
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+    format!("User-agent: *\nAllow: /\n{disallow}\nSitemap: https://{domain}/sitemap.xml\n")
 }
 
-pub async fn sitemap_xml(State(state): State<AppState>) -> Response {
-    let mut urls = String::new();
-    let domain = &state.site_domain;
-
+fn sitemap_xml(domain: &str) -> String {
+    let mut alternates = String::new();
     for locale in Locale::ALL {
         let tag = locale.tag();
-        urls.push_str(&format!("  <url>\n    <loc>https://{domain}/{tag}</loc>\n"));
-        for alt in Locale::ALL {
-            let alt_tag = alt.tag();
-            urls.push_str(&format!(
-                "    <xhtml:link rel=\"alternate\" hreflang=\"{alt_tag}\" href=\"https://{domain}/{alt_tag}\"/>\n"
-            ));
-        }
-        urls.push_str(
-            &format!("    <xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"https://{domain}/\"/>\n"),
-        );
-        urls.push_str("  </url>\n");
+        writeln!(
+            alternates,
+            r#"    <xhtml:link rel="alternate" hreflang="{tag}" href="https://{domain}/{tag}"/>"#
+        )
+        .unwrap();
     }
-
-    let body = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"\n\
-         \x20       xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n\
-         {urls}\
-         </urlset>\n"
-    );
-    (
-        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-        body,
+    writeln!(
+        alternates,
+        r#"    <xhtml:link rel="alternate" hreflang="x-default" href="https://{domain}/"/>"#
     )
-        .into_response()
+    .unwrap();
+
+    let mut body = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:xhtml="http://www.w3.org/1999/xhtml">
+"#,
+    );
+    for locale in Locale::ALL {
+        let tag = locale.tag();
+        writeln!(
+            body,
+            "  <url>\n    <loc>https://{domain}/{tag}</loc>\n{alternates}  </url>"
+        )
+        .unwrap();
+    }
+    body.push_str("</urlset>\n");
+    body
 }
 
-pub async fn favicon() -> Response {
-    Redirect::permanent("/static/icons/favicon.ico").into_response()
-}
-
-pub async fn manifest(State(state): State<AppState>) -> Response {
+fn manifest(domain: &str) -> String {
     let manifest = serde_json::json!({
-        "name": state.site_domain.as_ref(),
-        "short_name": state.site_domain.as_ref(),
+        "name": domain,
+        "short_name": domain,
         "start_url": "/",
         "display": "standalone",
         "background_color": "#FFFFFF",
@@ -122,13 +144,5 @@ pub async fn manifest(State(state): State<AppState>) -> Response {
         ]
     });
 
-    let body = serde_json::to_string_pretty(&manifest).expect("manifest serialization cannot fail");
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/manifest+json; charset=utf-8",
-        )],
-        body,
-    )
-        .into_response()
+    serde_json::to_string_pretty(&manifest).expect("manifest serialization cannot fail")
 }

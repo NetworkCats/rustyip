@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -30,13 +28,14 @@ mod filters {
 
 #[derive(Template)]
 #[template(path = "index.html")]
-struct IndexTemplate {
+struct IndexTemplate<'a> {
     ip: String,
-    query: String,
+    query: &'a str,
     is_query: bool,
-    site_domain: Arc<str>,
-    ipv4_domain: Arc<str>,
+    site_domain: &'a str,
+    ipv4_domain: &'a str,
     css_version: u64,
+    icons_version: u64,
     js_version: u64,
     asn: String,
     asn_number: Option<u32>,
@@ -56,12 +55,13 @@ struct IndexTemplate {
 
 #[derive(Template)]
 #[template(path = "error_alert.html")]
-struct ErrorAlertTemplate {
-    site_domain: Arc<str>,
+struct ErrorAlertTemplate<'a> {
+    site_domain: &'a str,
     css_version: u64,
+    icons_version: u64,
     js_version: u64,
-    query: String,
-    error_message: String,
+    query: &'a str,
+    error_message: &'a str,
     locale: Locale,
     lang_tag: &'static str,
     html_dir: &'static str,
@@ -70,12 +70,12 @@ struct ErrorAlertTemplate {
 
 #[derive(Template)]
 #[template(path = "error_page.html")]
-struct ErrorPageTemplate {
-    site_domain: Arc<str>,
+struct ErrorPageTemplate<'a> {
+    site_domain: &'a str,
     css_version: u64,
     status_code: u16,
-    status_text: String,
-    error_message: String,
+    status_text: &'static str,
+    error_message: &'a str,
     lang_tag: &'static str,
     html_dir: &'static str,
     locale: Locale,
@@ -96,11 +96,12 @@ fn lookup_page_info(
 fn render_error_alert(state: &AppState, locale: Locale, query: &str, error: &AppError) -> Response {
     let error_msg = i18n::translate(locale, error.message());
     let template = ErrorAlertTemplate {
-        site_domain: state.site_domain.clone(),
+        site_domain: &state.site_domain,
         css_version: static_assets::asset_version("style.css"),
+        icons_version: static_assets::asset_version("simple-line-icons.css"),
         js_version: static_assets::asset_version("script.js"),
-        query: query.to_owned(),
-        error_message: error_msg.to_owned(),
+        query,
+        error_message: error_msg,
         locale,
         lang_tag: locale.tag(),
         html_dir: locale.html_dir(),
@@ -114,18 +115,18 @@ fn render_error_alert(state: &AppState, locale: Locale, query: &str, error: &App
 }
 
 fn render_error_page(
-    site_domain: &Arc<str>,
+    site_domain: &str,
     locale: Locale,
     status: StatusCode,
     message: &str,
 ) -> Response {
     let localized_message = i18n::translate(locale, message);
     let template = ErrorPageTemplate {
-        site_domain: site_domain.clone(),
+        site_domain,
         css_version: static_assets::asset_version("style.css"),
         status_code: status.as_u16(),
-        status_text: status.canonical_reason().unwrap_or("Error").to_owned(),
-        error_message: localized_message.to_owned(),
+        status_text: status.canonical_reason().unwrap_or("Error"),
+        error_message: localized_message,
         lang_tag: locale.tag(),
         html_dir: locale.html_dir(),
         locale,
@@ -136,17 +137,28 @@ fn render_error_page(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct RootQuery {
+    ip: Option<String>,
+    lang: Option<String>,
+}
+
 pub async fn root_redirect(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<IpQuery>,
+    Query(RootQuery { ip, lang }): Query<RootQuery>,
 ) -> Response {
+    let query = IpQuery { ip };
     // CLI clients and JSON requests bypass i18n entirely.
     if let Some(response) = handle_non_browser_request(&state, &headers, &query) {
         return response;
     }
 
-    let locale = i18n::negotiate_locale(&headers);
+    let locale = lang
+        .as_deref()
+        .and_then(|path| path.strip_prefix('/'))
+        .and_then(Locale::from_tag)
+        .unwrap_or_else(|| i18n::negotiate_locale(&headers));
     let mut redirect_path = format!("/{}", locale.tag());
     append_ip_query(&mut redirect_path, &query);
 
@@ -154,10 +166,15 @@ pub async fn root_redirect(
 }
 
 pub async fn root_trailing_slash(
+    state: State<AppState>,
+    headers: HeaderMap,
     Path(lang): Path<String>,
     Query(query): Query<IpQuery>,
 ) -> Response {
-    let mut redirect_path = format!("/{lang}");
+    let Some(locale) = Locale::from_tag(&lang) else {
+        return not_found(state, headers).await;
+    };
+    let mut redirect_path = format!("/{}", locale.tag());
     append_ip_query(&mut redirect_path, &query);
     Redirect::permanent(&redirect_path).into_response()
 }
@@ -168,16 +185,8 @@ pub async fn root(
     headers: HeaderMap,
     Query(query): Query<IpQuery>,
 ) -> Response {
-    let locale = match Locale::from_tag(&lang) {
-        Some(l) => l,
-        None => {
-            return render_error_page(
-                &state.site_domain,
-                Locale::En,
-                StatusCode::NOT_FOUND,
-                "The page you are looking for does not exist.",
-            );
-        }
+    let Some(locale) = Locale::from_tag(&lang) else {
+        return not_found(State(state), headers).await;
     };
 
     if let Some(response) = handle_non_browser_request(&state, &headers, &query) {
@@ -190,26 +199,26 @@ pub async fn root(
         return Redirect::temporary(&format!("/{}", locale.tag())).into_response();
     }
 
-    let query_str = query.ip.clone().unwrap_or_default();
+    let query_str = query.ip.as_deref().unwrap_or_default();
 
     let ip = match resolve_ip(&headers, &query, state.dev_mode) {
         Ok(ip) => ip,
-        Err(e) => return render_error_alert(&state, locale, &query_str, &e),
+        Err(e) => return render_error_alert(&state, locale, query_str, &e),
     };
 
     let info = match lookup_page_info(&state.db, ip, locale) {
         Ok(info) => info,
-        Err(e) => return render_error_alert(&state, locale, &query_str, &e),
+        Err(e) => return render_error_alert(&state, locale, query_str, &e),
     };
 
-    let is_query = query.ip.is_some();
     let template = IndexTemplate {
         ip: info.ip,
-        query: query.ip.unwrap_or_default(),
-        is_query,
-        site_domain: state.site_domain.clone(),
-        ipv4_domain: state.ipv4_domain.clone(),
+        query: query_str,
+        is_query: query.ip.is_some(),
+        site_domain: &state.site_domain,
+        ipv4_domain: &state.ipv4_domain,
         css_version: static_assets::asset_version("style.css"),
+        icons_version: static_assets::asset_version("simple-line-icons.css"),
         js_version: static_assets::asset_version("script.js"),
         asn: info.asn,
         asn_number: info.asn_number,
@@ -229,7 +238,7 @@ pub async fn root(
 
     match template.render() {
         Ok(html) => Html(html).into_response(),
-        Err(_) => render_error_alert(&state, locale, &query_str, &AppError::TemplateRenderFailed),
+        Err(_) => render_error_alert(&state, locale, query_str, &AppError::TemplateRenderFailed),
     }
 }
 

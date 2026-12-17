@@ -294,7 +294,9 @@ mod tests {
     }
 
     fn test_shared_db() -> SharedDb {
-        new_shared(test_reader())
+        static DB: std::sync::LazyLock<SharedDb> =
+            std::sync::LazyLock::new(|| new_shared(test_reader()));
+        DB.clone()
     }
 
     #[test]

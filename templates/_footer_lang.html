@@ -1,4 +1,5 @@
-<form class="footer-lang" method="GET" action="/{{ lang_tag }}">
+<form class="footer-lang" method="GET" action="/">
+  {% if !query.is_empty() %}<input type="hidden" name="ip" value="{{ query }}">{% endif %}
   <label for="lang-select" class="sr-only">{{ "Language"|t(locale) }}</label>
   <select id="lang-select" name="lang" class="lang-select" autocomplete="off" onchange="if(this.value){var u=new(window.URL)(this.value,window.location.origin);u.search=window.location.search;window.location.href=u.href}">
     {% for l in all_locales %}

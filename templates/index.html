@@ -53,7 +53,7 @@
 {% endblock %}
 
 {% block head_stylesheets %}
-  <link rel="stylesheet" href="/static/simple-line-icons.css?v={{ css_version }}">
+  <link rel="stylesheet" href="/static/simple-line-icons.css?v={{ icons_version }}">
 {% endblock %}
 
 {% block content %}
@@ -61,6 +61,8 @@
     {% include "_search_form.html" %}
 
     <div itemscope itemtype="https://schema.org/WebPage"
+         data-mmdb-key="{{ locale.mmdb_key() }}"
+         data-new-tab-text="{{ "opens in a new tab"|t(locale) }}"
          data-ipv4-domain="{{ ipv4_domain }}"
          data-copied-text="{{ "Copied"|t(locale) }}"
          data-yes-text="{{ "Yes"|t(locale) }}"

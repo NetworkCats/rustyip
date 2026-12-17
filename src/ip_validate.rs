@@ -99,60 +99,8 @@ fn is_global_ipv4(ip: Ipv4Addr) -> bool {
 /// documentation, discard, Teredo, 6to4, benchmarking, local-use NAT64,
 /// ORCHID, SRv6 SID, and all other non-globally-routable ranges.
 fn is_global_ipv6(ip: Ipv6Addr) -> bool {
-    // Unspecified address (::)
-    if ip.is_unspecified() {
-        return false;
-    }
-
-    // Loopback (::1)
-    if ip.is_loopback() {
-        return false;
-    }
-
     let segments = ip.segments();
     let first = segments[0];
-
-    // IPv4-mapped (::ffff:0:0/96) is not globally reachable as IPv6.
-    if first == 0
-        && segments[1] == 0
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0xFFFF
-    {
-        return false;
-    }
-
-    // IPv4-compatible (deprecated, ::/96 excluding :: and ::1)
-    if first == 0
-        && segments[1] == 0
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0
-    {
-        return false;
-    }
-
-    // fe80::/10 - Link-local
-    if (first & 0xFFC0) == 0xFE80 {
-        return false;
-    }
-
-    // fec0::/10 - Site-local (deprecated, RFC 3879)
-    if (first & 0xFFC0) == 0xFEC0 {
-        return false;
-    }
-
-    // fc00::/7 - Unique local address (ULA, RFC 4193)
-    if (first & 0xFE00) == 0xFC00 {
-        return false;
-    }
-
-    // ff00::/8 - Multicast
-    if (first & 0xFF00) == 0xFF00 {
-        return false;
-    }
 
     // 64:ff9b::/96 - Well-known IPv4/IPv6 translation prefix. Treat it as
     // global only when the embedded IPv4 address is global.
@@ -164,21 +112,6 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         && segments[5] == 0
     {
         return is_global_ipv4(ipv4_from_segments(segments[6], segments[7]));
-    }
-
-    // 64:ff9b:1::/48 - Local-use IPv4/IPv6 translation prefix.
-    if first == 0x0064 && segments[1] == 0xFF9B && segments[2] == 1 {
-        return false;
-    }
-
-    // 100::/64 - Discard prefix (RFC 6666)
-    if first == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
-        return false;
-    }
-
-    // 100:0:0:1::/64 - Dummy IPv6 prefix.
-    if first == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 1 {
-        return false;
     }
 
     // Outside 2000::/3, IPv6 addresses are not global unicast unless handled
@@ -205,11 +138,6 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
 
     // 3fff::/20 - Documentation
     if first == 0x3FFF && (segments[1] & 0xF000) == 0 {
-        return false;
-    }
-
-    // 5f00::/16 - Segment Routing (SRv6) SIDs
-    if first == 0x5F00 {
         return false;
     }
 

@@ -21,22 +21,21 @@ function isGlobalIPv4(o) {
   if (a === 127) return false;
   if (a === 169 && b === 254) return false;
   if (a === 172 && (b & 240) === 16) return false;
-  if (a === 192 && b === 0 && c === 0) return false;
+  if (a === 192 && b === 0 && c === 0) return o[3] === 9 || o[3] === 10;
   if (a === 192 && b === 0 && c === 2) return false;
   if (a === 192 && b === 88 && c === 99) return false;
   if (a === 192 && b === 168) return false;
   if (a === 198 && (b === 18 || b === 19)) return false;
   if (a === 198 && b === 51 && c === 100) return false;
   if (a === 203 && b === 0 && c === 113) return false;
-  if (a >= 224 && a <= 239) return false;
-  if (a >= 240) return false;
-  return true;
+  return a < 224;
 }
 
 function expandIPv6(s) {
-  s = s.replace(/^\[|\]$/g, "");
   const halves = s.split("::");
   if (halves.length > 2) return null;
+  // A dotted IPv4 suffix is only valid at the very end of the address.
+  if (halves.length === 2 && halves[0].includes(".")) return null;
 
   const parseHalf = (h) => {
     if (h === "") return [];
@@ -54,14 +53,14 @@ function expandIPv6(s) {
 
   const left = parseHalf(halves[0]);
   if (left === null) return null;
-  let right = halves.length === 2 ? parseHalf(halves[1]) : [];
+  const right = halves.length === 2 ? parseHalf(halves[1]) : [];
   if (right === null) return null;
   if (halves.length === 1 && left.length !== 8) return null;
 
   let groups = left;
   if (halves.length === 2) {
     const fill = 8 - left.length - right.length;
-    if (fill < 0) return null;
+    if (fill <= 0) return null;
     groups = [...left, ...Array(fill).fill("0"), ...right];
   }
   if (groups.length !== 8) return null;
@@ -74,28 +73,24 @@ function expandIPv6(s) {
   return seg;
 }
 
+// Keep the public address rules aligned with src/ip_validate.rs.
 function isGlobalIPv6(seg) {
-  if (seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 &&
-      seg[4] === 0 && seg[5] === 0 && seg[6] === 0 && seg[7] === 0) return false;
-  if (seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 &&
-      seg[4] === 0 && seg[5] === 0 && seg[6] === 0 && seg[7] === 1) return false;
-  if (seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 &&
-      seg[4] === 0 && seg[5] === 0xFFFF) {
-    return isGlobalIPv4([seg[6] >> 8, seg[6] & 255, seg[7] >> 8, seg[7] & 255]);
+  const [first, second, third, fourth, fifth, sixth, high, low] = seg;
+  if (first === 0x64 && second === 0xff9b && !(third | fourth | fifth | sixth)) {
+    return isGlobalIPv4([high >> 8, high & 255, low >> 8, low & 255]);
   }
-  if (seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 &&
-      seg[4] === 0 && seg[5] === 0) return false;
-  const f = seg[0];
-  if ((f & 0xFFC0) === 0xFE80) return false;
-  if ((f & 0xFFC0) === 0xFEC0) return false;
-  if ((f & 0xFE00) === 0xFC00) return false;
-  if ((f & 0xFF00) === 0xFF00) return false;
-  if (f === 0x0100 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0) return false;
-  if (f === 0x2001 && seg[1] === 0x0DB8) return false;
-  if (f === 0x2001 && seg[1] === 0x0000) return false;
-  if (f === 0x2002) {
-    return isGlobalIPv4([seg[1] >> 8, seg[1] & 255, seg[2] >> 8, seg[2] & 255]);
+
+  if ((first & 0xe000) !== 0x2000) return false;
+  if (first === 0x2001 && second < 0x200) {
+    if (second === 1 && !(third | fourth | fifth | sixth | high)) {
+      return low >= 1 && low <= 3;
+    }
+    return second === 3 || (second === 4 && third === 0x112)
+      || (second >= 0x20 && second <= 0x3f);
   }
+  if (first === 0x2001 && second === 0xdb8) return false;
+  if (first === 0x2002) return false;
+  if (first === 0x3fff && second < 0x1000) return false;
   return true;
 }
 
@@ -210,7 +205,7 @@ function initCopyIp(wrap) {
 
 {
   const root = document.getElementById("ip-info-root");
-  if (root) {
+  if (root && !root.hasAttribute("data-is-query")) {
     const section = document.getElementById("alt-ip-section");
     if (section) initAltIp(root, section);
   }
@@ -219,15 +214,13 @@ function initCopyIp(wrap) {
 function initAltIp(root, section) {
   const ipv4Domain = root.getAttribute("data-ipv4-domain");
   const copiedText = root.getAttribute("data-copied-text");
-  let primaryIp = root.querySelector(".ip-display")?.textContent;
+  const primaryIp = root.querySelector(".ip-display")?.textContent.trim();
   if (!primaryIp) return;
-  primaryIp = primaryIp.trim();
-
   const primaryIsIPv6 = primaryIp.includes(":");
+  if (primaryIsIPv6 && !ipv4Domain) return;
 
-  const langTag = document.documentElement.getAttribute("lang") || "en";
-  const mmdbKeyMap = { en: "en", de: "de", es: "es", fr: "fr", ja: "ja", ru: "ru", "pt": "pt-BR", "zh-Hans": "zh-CN", "zh-Hant": "zh-CN" };
-  const mmdbKey = mmdbKeyMap[langTag] || "en";
+  const mmdbKey = root.getAttribute("data-mmdb-key") || "en";
+  const newTabText = root.getAttribute("data-new-tab-text") || "opens in a new tab";
   const yesText = root.getAttribute("data-yes-text") || "Yes";
   const noText = root.getAttribute("data-no-text") || "No";
   const tableLabel = root.getAttribute("data-table-label") || "IP address information";
@@ -328,7 +321,7 @@ function initAltIp(root, section) {
       a.textContent = `AS${asnNum}`;
       const newTabHint = document.createElement("span");
       newTabHint.className = "sr-only";
-      newTabHint.textContent = ` (opens in a new tab)`;
+      newTabHint.textContent = ` (${newTabText})`;
       a.appendChild(newTabHint);
       td.appendChild(a);
       addRow(tbody, labelFor("asn"), td);
@@ -383,14 +376,12 @@ function initAltIp(root, section) {
       initCopyIp(section.querySelector(".ip-copy-wrap"));
       scaleIpv6(section.querySelector(".ip-display"));
       section.hidden = false;
-      // Force reflow before adding the visible class for transition
-      void section.offsetHeight;
       section.classList.add("alt-visible");
     }, primaryIsIPv6 ? 300 : 0);
   }
 
-  async function fetchJson(ip) {
-    const r = await fetch(`/json?ip=${encodeURIComponent(ip)}`);
+  async function fetchJson(ip, signal) {
+    const r = await fetch(`/json?ip=${encodeURIComponent(ip)}`, { signal });
     if (!r.ok) throw new Error(r.status);
     return r.json();
   }
@@ -405,31 +396,24 @@ function initAltIp(root, section) {
   }
 
   async function detectAltIp() {
-    if (primaryIsIPv6 && ipv4Domain) {
-      showSkeleton();
-      try {
-        const r = await fetch(`https://${ipv4Domain}/`, { signal: AbortSignal.timeout(5000) });
-        if (!r.ok) throw new Error(r.status);
-        const ip = (await r.text()).trim();
-        if (!ip || ip.includes(":")) { hideSkeleton(); return; }
-        const info = await fetchJson(ip);
-        showAltIp(ip, info);
-      } catch {
-        hideSkeleton();
+    if (primaryIsIPv6) showSkeleton();
+    try {
+      // One deadline covers address detection, JSON lookup and reading both bodies.
+      const signal = AbortSignal.timeout(5000);
+      const endpoint = primaryIsIPv6 ? `https://${ipv4Domain}/` : "/ip";
+      const response = await fetch(endpoint, { signal });
+      if (!response.ok) throw new Error(response.status);
+      const ip = (await response.text()).trim();
+      if (primaryIsIPv6 ? !parseIPv4(ip) : !expandIPv6(ip)) {
+        if (primaryIsIPv6) hideSkeleton();
+        return;
       }
-    } else if (!primaryIsIPv6) {
-      try {
-        const r = await fetch("/ip", { signal: AbortSignal.timeout(5000) });
-        if (!r.ok) throw new Error(r.status);
-        const ip = (await r.text()).trim();
-        if (!ip || ip === primaryIp || !ip.includes(":")) return;
-        const info = await fetchJson(ip);
-        showAltIp(ip, info);
-      } catch { /* network/timeout — silently ignore */ }
+      showAltIp(ip, await fetchJson(ip, signal));
+    } catch {
+      // The primary result remains usable if the second network is unavailable.
+      if (primaryIsIPv6) hideSkeleton();
     }
   }
 
-  if (!root.hasAttribute("data-is-query")) {
-    detectAltIp();
-  }
+  detectAltIp();
 }

@@ -24,7 +24,7 @@ pub use api::{
     vpn_handler,
 };
 pub use html::{not_found, root, root_redirect, root_trailing_slash};
-pub use seo::{build_openapi_json, favicon, manifest, openapi_json, robots_txt, sitemap_xml};
+pub(crate) use seo::site_routes;
 
 #[derive(serde::Deserialize)]
 pub struct IpQuery {
@@ -39,7 +39,6 @@ pub struct AppState {
     pub site_domain: Arc<str>,
     pub ipv4_domain: Arc<str>,
     pub dev_mode: bool,
-    pub openapi_json: Arc<str>,
 }
 
 fn resolve_ip(headers: &HeaderMap, query: &IpQuery, dev_mode: bool) -> Result<IpAddr, AppError> {
@@ -110,37 +109,35 @@ fn handle_non_browser_request(
     headers: &HeaderMap,
     query: &IpQuery,
 ) -> Option<Response> {
-    let ua = headers
-        .get("User-Agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if is_plain_text_agent(ua) && query.ip.is_none() {
-        return Some(match extract_client_ip(headers, state.dev_mode) {
-            Ok(ip) => format!("{ip}\n").into_response(),
-            Err(e) => e.into_response(),
-        });
+    if query.ip.is_some() {
+        return None;
     }
 
-    if wants_json(headers) && query.ip.is_none() {
+    // An explicit representation takes precedence over the user-agent default.
+    if wants_json(headers) {
         return Some(
-            match extract_client_ip(headers, state.dev_mode)
+            extract_client_ip(headers, state.dev_mode)
                 .and_then(|ip| lookup_json_response(&state.db, ip))
-            {
-                Ok(response) => response,
-                Err(e) => e.into_response(),
-            },
+                .unwrap_or_else(IntoResponse::into_response),
         );
     }
 
-    None
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    is_plain_text_agent(ua).then(|| match extract_client_ip(headers, state.dev_mode) {
+        Ok(ip) => format!("{ip}\n").into_response(),
+        Err(e) => e.into_response(),
+    })
 }
 
 fn wants_json(headers: &HeaderMap) -> bool {
     headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(accepts_application_json)
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(accepts_application_json)
 }
 
 fn accepts_application_json(accept: &str) -> bool {
